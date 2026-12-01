@@ -8,6 +8,7 @@ Usage:
     ./savi_box_simulator.py --config configs/level_4.json
     ./savi_box_simulator.py --batch configs/level_*.json
     ./savi_box_simulator.py --batch configs/level_1.json --no_noise --output scenes
+    ./savi_box_simulator.py --batch configs/level_1.json --depth_scale_std 0.01   # each camera's depth 1 % off (std)
 
 Without --batch, the simulator opens a window. Add boxes and change them in the panel, navigate the
 3D view with the mouse (dragging turns around the table) and press "Capture" to acquire an image from that viewpoint. In the end,
@@ -624,6 +625,22 @@ def exposure(noise, seed, image):
     return float(rng.normal(1.0, noise["gain_std"])), float(rng.normal(0.0, noise["bias_std"]))
 
 
+def depth_scale(noise, seed, image):
+    """Depth scale error k of one camera: measured depth = k * true depth.
+
+    Real RGB-D cameras measure depth with a small calibration error, different in every unit (typically
+    0.5-2 %: baseline / focal length of a stereo pair, or the projector of a structured-light camera). Each
+    image here is taken as a different camera, with k ~ N(1, depth_scale_std); depth_scale_std = 0 is off.
+    Since a pixel's point is z * K^-1 [u, v, 1], scaling z stretches the whole cloud along the camera's rays.
+    Own random generator per image, as exposure(), so the window shows the value the exported scene will have.
+    """
+    std = noise.get("depth_scale_std", 0.0)
+    if std <= 0:
+        return 1.0
+    rng = np.random.default_rng([seed, image, 2])
+    return float(rng.normal(1.0, std))
+
+
 def add_color_noise(color, noise, rng, misalignment, s=1.0, b=0.0):
     """Misalignment and blur mix the colors of neighboring objects near their boundaries. s and b come from exposure()."""
     if noise["blur_px"] > 0:
@@ -686,15 +703,17 @@ def write_scene(config, folder, with_noise=True, with_ground_truth=True):
     angle = rng.uniform(0, 2 * np.pi)
     misalignment = noise["misalignment_px"] * np.array([np.cos(angle), np.sin(angle)])
 
-    photometry = []
+    photometry, depth_scales = [], []
     for i, T in enumerate(poses):
         color, z = scene.render(T, K, width, height)
-        s, b = 1.0, 0.0
+        s, b, k = 1.0, 0.0, 1.0
         if with_noise:
             s, b = exposure(noise, config["seed"], i)
+            k = depth_scale(noise, config["seed"], i)
             color = add_color_noise(color, noise, rng, misalignment, s, b)
-            z = add_depth_noise(z, noise, rng)
+            z = add_depth_noise(k * z, noise, rng)
         photometry.append({"image": f"{i:03d}", "s": float(s), "b": float(b)})
+        depth_scales.append({"image": f"{i:03d}", "k": float(k)})
         rgb8 = (color * 255 + 0.5).astype(np.uint8)
         cv2.imwrite(str(folder / "rgb" / f"{i:03d}.png"), rgb8[..., ::-1])
         o3d.t.io.write_point_cloud(str(folder / "point_clouds" / f"{i:03d}.ply"), depth_to_point_cloud(z, rgb8, K))
@@ -713,6 +732,7 @@ def write_scene(config, folder, with_noise=True, with_ground_truth=True):
                        "length": b["length"], "width": b["width"], "height": b["height"], "color": b["color"]}
                       for b in scene.boxes],
             "photometry": photometry,
+            "depth_scale": depth_scales,   # measured depth = k * true depth (depth_scale_std; all 1 when off)
             "with_noise": with_noise,
         }
         (folder / "ground_truth.json").write_text(json.dumps(ground_truth, indent=2), encoding="utf-8")
@@ -1235,11 +1255,12 @@ class Frontend:
         if self.with_noise.checked:
             # Same exposure as in the exported scene. The other noise is random, as in any acquisition
             s, b = exposure(noise, self.config["seed"], image)
+            k = depth_scale(noise, self.config["seed"], image)
             rng = np.random.default_rng([self.config["seed"], image, 1])
             angle = rng.uniform(0, 2 * np.pi)
             misalignment = noise["misalignment_px"] * np.array([np.cos(angle), np.sin(angle)])
             color = add_color_noise(color, noise, rng, misalignment, s, b)
-            z = add_depth_noise(z, noise, rng)
+            z = add_depth_noise(k * z, noise, rng)
             if noise.get("exposure_changes", False):
                 self.message.text = f"Image {image:03d}: s = {s:.2f}, b = {b:+.2f}"
         rgb8 = (color * 255 + 0.5).astype(np.uint8)
@@ -1372,7 +1393,11 @@ def generate_scenes(args):
         config = read_config(path)
         if args.exposure_changes:
             config["noise"]["exposure_changes"] = True
+        if args.depth_scale_std is not None:
+            config["noise"]["depth_scale_std"] = args.depth_scale_std
         name = config["name"] + ("_no_noise" if args.no_noise else "") + ("_exposure" if args.exposure_changes else "")
+        if args.depth_scale_std:
+            name += f"_depth_scale_{args.depth_scale_std:g}"
         folder = Path(args.output) / name
         _, poses = write_scene(config, folder, with_noise=not args.no_noise, with_ground_truth=not args.no_ground_truth)
         print(f"{name}: {len(poses)} images in {folder}")
@@ -1396,6 +1421,8 @@ def main():
     parser.add_argument("--no_noise", action="store_true", help="--batch generates the images without noise")
     parser.add_argument("--exposure_changes", action="store_true", help="--batch gives each image its own brightness and contrast")
     parser.add_argument("--no_ground_truth", action="store_true", help="--batch does not write ground_truth.json (test scenes)")
+    parser.add_argument("--depth_scale_std", type=float, default=None, metavar="STD",
+                        help="--batch: each camera measures depth k times the true one, k ~ N(1, STD) (e.g. 0.01 = 1 %%)")
     parser.add_argument("--self_test", action="store_true", help="goes through the window automatically and exits")
     args = parser.parse_args()
 
