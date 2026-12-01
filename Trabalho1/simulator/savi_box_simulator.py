@@ -9,6 +9,7 @@ Usage:
     ./savi_box_simulator.py --batch configs/level_*.json
     ./savi_box_simulator.py --batch configs/level_1.json --no_noise --output scenes
     ./savi_box_simulator.py --batch configs/level_1.json --depth_scale_std 0.01   # each camera's depth 1 % off (std)
+    ./savi_box_simulator.py --batch configs/level_1.json --depth_quant_px 0.25    # stereo depth in 1/4-pixel disparity steps
 
 Without --batch, the simulator opens a window. Add boxes and change them in the panel, navigate the
 3D view with the mouse (dragging turns around the table) and press "Capture" to acquire an image from that viewpoint. In the end,
@@ -641,6 +642,25 @@ def depth_scale(noise, seed, image):
     return float(rng.normal(1.0, std))
 
 
+def quantize_depth(z, noise, fx):
+    """Depth quantization of a stereo (or structured-light) camera.
+
+    The camera measures the disparity d = fx * B / z (pixels, B = stereo_baseline) only in steps of depth_quant_px
+    (its sub-pixel resolution), and converts it back: z = fx * B / d. Depth can then take only some values, and the
+    gap between them grows with z^2: dz ~ z^2 * depth_quant_px / (fx * B) (7 mm at 1.2 m for 1/8 px, B = 5 cm).
+    A flat surface seen at an angle becomes a staircase. depth_quant_px = 0 is off. No randomness.
+    """
+    step = noise.get("depth_quant_px", 0.0)
+    if step <= 0:
+        return z
+    fB = fx * noise.get("stereo_baseline", 0.05)
+    output = z.copy()
+    valid = z > 0
+    disparity = np.maximum(np.round(fB / z[valid] / step), 1) * step
+    output[valid] = fB / disparity
+    return output.astype(np.float32)
+
+
 def add_color_noise(color, noise, rng, misalignment, s=1.0, b=0.0):
     """Misalignment and blur mix the colors of neighboring objects near their boundaries. s and b come from exposure()."""
     if noise["blur_px"] > 0:
@@ -711,7 +731,7 @@ def write_scene(config, folder, with_noise=True, with_ground_truth=True):
             s, b = exposure(noise, config["seed"], i)
             k = depth_scale(noise, config["seed"], i)
             color = add_color_noise(color, noise, rng, misalignment, s, b)
-            z = add_depth_noise(k * z, noise, rng)
+            z = quantize_depth(add_depth_noise(k * z, noise, rng), noise, K[0, 0])
         photometry.append({"image": f"{i:03d}", "s": float(s), "b": float(b)})
         depth_scales.append({"image": f"{i:03d}", "k": float(k)})
         rgb8 = (color * 255 + 0.5).astype(np.uint8)
@@ -1260,7 +1280,7 @@ class Frontend:
             angle = rng.uniform(0, 2 * np.pi)
             misalignment = noise["misalignment_px"] * np.array([np.cos(angle), np.sin(angle)])
             color = add_color_noise(color, noise, rng, misalignment, s, b)
-            z = add_depth_noise(k * z, noise, rng)
+            z = quantize_depth(add_depth_noise(k * z, noise, rng), noise, K[0, 0])
             if noise.get("exposure_changes", False):
                 self.message.text = f"Image {image:03d}: s = {s:.2f}, b = {b:+.2f}"
         rgb8 = (color * 255 + 0.5).astype(np.uint8)
@@ -1398,6 +1418,10 @@ def generate_scenes(args):
         name = config["name"] + ("_no_noise" if args.no_noise else "") + ("_exposure" if args.exposure_changes else "")
         if args.depth_scale_std:
             name += f"_depth_scale_{args.depth_scale_std:g}"
+        if args.depth_quant_px is not None:
+            config["noise"]["depth_quant_px"] = args.depth_quant_px
+        if args.depth_quant_px:
+            name += f"_depth_quant_{args.depth_quant_px:g}"
         folder = Path(args.output) / name
         _, poses = write_scene(config, folder, with_noise=not args.no_noise, with_ground_truth=not args.no_ground_truth)
         print(f"{name}: {len(poses)} images in {folder}")
@@ -1423,6 +1447,8 @@ def main():
     parser.add_argument("--no_ground_truth", action="store_true", help="--batch does not write ground_truth.json (test scenes)")
     parser.add_argument("--depth_scale_std", type=float, default=None, metavar="STD",
                         help="--batch: each camera measures depth k times the true one, k ~ N(1, STD) (e.g. 0.01 = 1 %%)")
+    parser.add_argument("--depth_quant_px", type=float, default=None, metavar="STEP",
+                        help="--batch: stereo disparity measured in steps of STEP pixels (e.g. 0.125), baseline stereo_baseline")
     parser.add_argument("--self_test", action="store_true", help="goes through the window automatically and exits")
     args = parser.parse_args()
 

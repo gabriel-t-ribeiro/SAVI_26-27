@@ -124,7 +124,9 @@
     "exposure_changes": false,
     "gain_std": 0.15,
     "bias_std": 0.04,
-    "depth_scale_std": 0.0
+    "depth_scale_std": 0.0,
+    "depth_quant_px": 0.0,
+    "stereo_baseline": 0.05
   },
   "boxes": [],
   "poster": {
